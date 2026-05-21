@@ -40,6 +40,7 @@ WELCOME = (
     "📚 *Questions* — Practice problems with explanations\n\n"
     "*Commands:*\n"
     "/lang `en|cn|jp|bilingual` — Set output language\n"
+    "/status — Check your plan\n"
     "/pro — Upgrade to Pro\n"
     "/help — Show this message\n\n"
     "🆓 *Free:* 1 PDF per day\n"
@@ -80,6 +81,24 @@ async def cmd_lang(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"✅ Language set to *{LANG_DISPLAY[lang]}*",
         parse_mode="Markdown",
     )
+
+
+async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = users.get_user(update.effective_user.id)
+    if user["is_pro"]:
+        await update.message.reply_text(
+            "⭐ *NeuraNote Pro*\n\nYou have unlimited PDF analyses.",
+            parse_mode="Markdown",
+        )
+    else:
+        today_count = user["daily_count"] if user["last_date"] == str(__import__("datetime").date.today()) else 0
+        remaining = max(0, 1 - today_count)
+        await update.message.reply_text(
+            f"🆓 *Free Plan*\n\n"
+            f"PDFs remaining today: *{remaining}/1*\n\n"
+            f"Use /buy to upgrade to Pro ⭐",
+            parse_mode="Markdown",
+        )
 
 
 async def cmd_pro(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -298,6 +317,7 @@ def main():
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("lang", cmd_lang))
+    app.add_handler(CommandHandler("status", cmd_status))
     app.add_handler(CommandHandler("pro", cmd_pro))
     app.add_handler(CommandHandler("buy", cmd_buy))
     app.add_handler(PreCheckoutQueryHandler(handle_pre_checkout))
