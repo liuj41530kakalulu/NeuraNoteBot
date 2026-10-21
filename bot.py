@@ -1,4 +1,5 @@
 import os
+import tempfile
 import logging
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, LabeledPrice
 from telegram.ext import (
@@ -10,7 +11,7 @@ from telegram.ext import (
     filters,
     ContextTypes,
 )
-from config import BOT_TOKEN, PRO_PRICE_STARS
+from config import BOT_TOKEN, PRO_PRICE_STARS, FREE_DAILY_LIMIT, PRO_PERIOD_DAYS
 import users
 import ai
 from pdf_parser import extract_text
@@ -21,8 +22,6 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-# Temporary in-memory PDF text store per user
-pdf_sessions: dict[int, str] = {}
 
 LANG_DISPLAY = {
     "en": "English",
@@ -41,12 +40,32 @@ WELCOME = (
     "*Commands:*\n"
     "/lang `en|cn|jp|bilingual` — Set output language\n"
     "/status — Check your plan\n"
-    "/pro — Upgrade to Pro\n"
+    "/pro — Pro plan details\n"
+    "/buy — Upgrade to Pro (Telegram Stars)\n"
     "/help — Show this message\n\n"
     "🆓 *Free:* 1 PDF per day\n"
-    "⭐ *Pro:* Unlimited + stronger AI\n\n"
+    f"⭐ *Pro:* Unlimited PDFs — {PRO_PRICE_STARS} Stars / month\n\n"
     "Send me a PDF to get started! 🚀"
 )
+
+
+UPSELL = (
+    f"⭐ Upgrade to *Pro* for unlimited PDFs — {PRO_PRICE_STARS} Telegram Stars / month.\n"
+    "👉 /buy to upgrade · /pro for details"
+)
+
+
+def _fmt(dt) -> str:
+    return dt.strftime("%Y-%m-%d %H:%M UTC")
+
+
+def _upsell(user_id: int) -> str:
+    if users.pro_expired(user_id):
+        return (
+            f"⌛ Your Pro plan expired on {_fmt(users.pro_until(user_id))}.\n"
+            f"👉 /buy to renew for another month ({PRO_PRICE_STARS} ⭐)."
+        )
+    return UPSELL
 
 
 # ── Command handlers ──────────────────────────────────────────────────────────
@@ -84,28 +103,30 @@ async def cmd_lang(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user = users.get_user(update.effective_user.id)
-    if user["is_pro"]:
+    uid = update.effective_user.id
+    if users.is_pro(uid):
         await update.message.reply_text(
-            "⭐ *NeuraNote Pro*\n\nYou have unlimited PDF analyses.",
+            "⭐ *NeuraNote Pro*\n\nYou have unlimited PDF analyses.\n"
+            f"Active until: *{_fmt(users.pro_until(uid))}*\n\n"
+            "Use /buy to extend by another month.",
             parse_mode="Markdown",
         )
     else:
-        today_count = user["daily_count"] if user["last_date"] == str(__import__("datetime").date.today()) else 0
-        remaining = max(0, 1 - today_count)
+        remaining = users.remaining_today(update.effective_user.id)
         await update.message.reply_text(
             f"🆓 *Free Plan*\n\n"
-            f"PDFs remaining today: *{remaining}/1*\n\n"
-            f"Use /buy to upgrade to Pro ⭐",
+            f"PDFs remaining today: *{remaining}/{FREE_DAILY_LIMIT}*\n\n"
+            + _upsell(uid),
             parse_mode="Markdown",
         )
 
 
 async def cmd_pro(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user = users.get_user(update.effective_user.id)
-    if user["is_pro"]:
+    uid = update.effective_user.id
+    if users.is_pro(uid):
         await update.message.reply_text(
-            "⭐ You're already on *NeuraNote Pro*! Enjoy unlimited access.",
+            "⭐ You're on *NeuraNote Pro* until "
+            f"*{_fmt(users.pro_until(uid))}*.\nUse /buy to add another month.",
             parse_mode="Markdown",
         )
         return
@@ -114,25 +135,18 @@ async def cmd_pro(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "Unlock the full experience:\n"
         "• Unlimited PDF analyses\n"
         "• All languages (CN / EN / JP / Bilingual)\n\n"
-        f"💰 *{PRO_PRICE_STARS} Telegram Stars* (~$5)\n\n"
-        "Use /buy to upgrade now!",
+        f"💰 *{PRO_PRICE_STARS} Telegram Stars / {PRO_PERIOD_DAYS} days* (~$5)\n"
+        "No auto-renewal — buy again to extend.\n\n"
+        "👉 Tap /buy to pay with Telegram Stars.",
         parse_mode="Markdown",
     )
 
 
 async def cmd_buy(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user = users.get_user(update.effective_user.id)
-    if user["is_pro"]:
-        await update.message.reply_text(
-            "⭐ You're already on *NeuraNote Pro*!",
-            parse_mode="Markdown",
-        )
-        return
-
     await context.bot.send_invoice(
         chat_id=update.effective_chat.id,
-        title="NeuraNote Pro",
-        description="Unlimited PDF analyses · All languages · No daily limits",
+        title="NeuraNote Pro (1 month)",
+        description=f"{PRO_PERIOD_DAYS} days of unlimited PDF analyses. Extends your current plan if active. No auto-renewal.",
         payload="pro_upgrade",
         provider_token="",
         currency="XTR",
@@ -146,10 +160,11 @@ async def handle_pre_checkout(update: Update, context: ContextTypes.DEFAULT_TYPE
 
 async def handle_successful_payment(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
-    users.set_pro(user_id)
+    until = users.extend_pro(user_id)
     await update.message.reply_text(
         "🎉 *Welcome to NeuraNote Pro!*\n\n"
         "You now have unlimited PDF analyses.\n"
+        f"Active until: *{_fmt(until)}*\n"
         "Upload a PDF to get started!",
         parse_mode="Markdown",
     )
@@ -164,14 +179,15 @@ async def handle_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not users.can_analyze(user_id):
         await update.message.reply_text(
             "⚠️ *Daily limit reached*\n\n"
-            "Free users get 1 PDF analysis per day.\n"
-            "Use /pro to unlock unlimited access!",
+            f"Free users get {FREE_DAILY_LIMIT} PDF analysis per day.\n\n"
+            + _upsell(user_id),
             parse_mode="Markdown",
         )
         return
 
     status = await update.message.reply_text("⏳ Downloading PDF...")
-    file_path = f"temp_{user_id}.pdf"
+    fd, file_path = tempfile.mkstemp(prefix="temp_", suffix=".pdf")
+    os.close(fd)
 
     try:
         tg_file = await update.message.document.get_file()
@@ -187,7 +203,7 @@ async def handle_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             return
 
-        pdf_sessions[user_id] = text
+        users.save_session(user_id, text)
         users.record_analysis(user_id)
 
         word_count = len(text.split())
@@ -204,7 +220,7 @@ async def handle_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
     except Exception as e:
-        logger.error(f"PDF handler error: {e}")
+        logger.exception("PDF handler error: %s", type(e).__name__)
         await status.edit_text("❌ Error processing PDF. Please try again.")
     finally:
         if os.path.exists(file_path):
@@ -239,13 +255,13 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = query.from_user.id
     action = query.data
 
-    if user_id not in pdf_sessions:
+    text = users.get_session(user_id)
+    if text is None:
         await query.edit_message_text(
             "❌ Session expired. Please upload your PDF again."
         )
         return
 
-    text = pdf_sessions[user_id]
     lang = users.get_user(user_id)["lang"]
 
     await query.edit_message_text(
@@ -289,7 +305,7 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
     except Exception as e:
-        logger.error(f"Button handler error: {e}")
+        logger.exception("Button handler error: %s", type(e).__name__)
         await query.edit_message_text(
             f"❌ Error generating content. Please try again.\n\n({type(e).__name__})",
             reply_markup=_make_keyboard(),
@@ -334,3 +350,5 @@ if __name__ == "__main__":
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
     main()
+
+
