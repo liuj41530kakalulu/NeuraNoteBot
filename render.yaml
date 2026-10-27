@@ -1,0 +1,26 @@
+# Render Blueprint — free web service running the bot in webhook mode.
+# Render sets RENDER_EXTERNAL_URL and PORT automatically; bot.py switches to
+# webhook mode when RENDER_EXTERNAL_URL (or WEBHOOK_URL) is present.
+services:
+  - type: web
+    name: neuranote-bot
+    runtime: python
+    plan: free
+    region: singapore
+    buildCommand: pip install -r requirements.txt
+    startCommand: python bot.py
+    healthCheckPath: /healthz
+    autoDeploy: true
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.8
+      - key: BOT_TOKEN
+        sync: false
+      - key: MONGODB_URI
+        sync: false
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: OPENAI_BASE_URL
+        value: https://api.gptsapi.net/v1
+      - key: WEBHOOK_SECRET
+        generateValue: true
