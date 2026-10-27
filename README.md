@@ -33,6 +33,8 @@
 ### セットアップ・デプロイ
 下記 [Setup](#setup) / [Deploy](#deploy) を参照してください。
 
+> ⚠️ Render 無料プランは15分アクセスがないとスリープします。スリープ中に届いた最初のメッセージは起動まで30〜60秒ほど遅れて返信されます（メッセージは失われません）。
+
 ---
 
 ## English
@@ -81,12 +83,23 @@ python bot.py
 | `OPENAI_BASE_URL` | – | Default `https://api.openai.com/v1` |
 | `MONGODB_URI` | ✅ | MongoDB connection string |
 | `SESSION_TTL_SECONDS` | – | How long PDF text is kept (default `86400`) |
+| `WEBHOOK_URL` | – | Public base URL → enables webhook mode (Render: auto via `RENDER_EXTERNAL_URL`) |
+| `WEBHOOK_SECRET` | – | Secret for the webhook path + `X-Telegram-Bot-Api-Secret-Token` (falls back to a hash of the token) |
+| `PORT` | – | Webhook listen port (default `10000`; Render sets it) |
 
 ### Deploy
-The repo includes a `Procfile` (`worker: python bot.py`) and `runtime.txt`, so it runs on Railway / Heroku-style platforms:
-1. Create a new project from this repo.
-2. Set the environment variables above in the dashboard.
-3. Run it as a **worker** (long polling — no public port needed).
+**Modes:** if `WEBHOOK_URL` or `RENDER_EXTERNAL_URL` is set, `bot.py` runs a small aiohttp server on `0.0.0.0:$PORT` (`GET /` and `/healthz` → 200, Telegram updates on a secret path) and registers the webhook. Otherwise it uses long polling (and removes any webhook).
+
+#### Render (free web service)
+1. Render dashboard → **New → Blueprint** → pick this repo (uses `render.yaml`).
+2. Fill in `BOT_TOKEN`, `MONGODB_URI`, `OPENAI_API_KEY` when asked. `OPENAI_BASE_URL`, `PYTHON_VERSION` and `WEBHOOK_SECRET` (auto-generated) are preset.
+3. In MongoDB Atlas → Network Access, allow `0.0.0.0/0` (Render free has no static IP).
+4. Only one instance may run per token: stop any local polling copy before deploying.
+
+> ⚠️ **Cold starts:** Render free web services sleep after 15 min without traffic. The first message after that wakes the service and is answered after ~30–60 s (Telegram retries, so nothing is lost). An external uptime pinger hitting `/healthz` avoids this, within Render's free-hour limits.
+
+#### Railway / Heroku-style
+The `Procfile` (`worker: python bot.py`) runs it as a polling **worker** — no public port needed.
 
 ---
 
@@ -112,10 +125,12 @@ The repo includes a `Procfile` (`worker: python bot.py`) and `runtime.txt`, so i
 ### 部署
 见上方 [Setup](#setup)、[Environment variables](#environment-variables)、[Deploy](#deploy)。
 
+> ⚠️ Render 免费版 15 分钟没有请求就会休眠，休眠后收到的第一条消息要等 30–60 秒冷启动才回复（消息不会丢）。
+
 ---
 
 ## Tech stack
-python-telegram-bot 21 · OpenAI API · PyMuPDF · MongoDB (pymongo) · Railway
+python-telegram-bot 21 · OpenAI API · PyMuPDF · MongoDB (pymongo) · Render / Railway
 
 ## Privacy
 Uploaded PDFs are deleted right after text extraction. Extracted text is auto-deleted from MongoDB after `SESSION_TTL_SECONDS`.

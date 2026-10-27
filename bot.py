@@ -1,6 +1,9 @@
 import os
+import hashlib
+import hmac
 import tempfile
 import logging
+import asyncio
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, LabeledPrice
 from telegram.ext import (
     Application,
@@ -327,7 +330,7 @@ async def _send_long(query, text: str):
 
 # ── Entry point ───────────────────────────────────────────────────────────────
 
-def main():
+def build_app() -> Application:
     app = Application.builder().token(BOT_TOKEN).build()
 
     app.add_handler(CommandHandler("start", cmd_start))
@@ -340,15 +343,94 @@ def main():
     app.add_handler(MessageHandler(filters.SUCCESSFUL_PAYMENT, handle_successful_payment))
     app.add_handler(MessageHandler(filters.Document.PDF, handle_pdf))
     app.add_handler(CallbackQueryHandler(handle_button))
+    return app
 
-    logger.info("NeuraNote Bot is running...")
+
+def webhook_base_url() -> str | None:
+    """Public base URL for webhook mode. Render sets RENDER_EXTERNAL_URL automatically."""
+    url = os.environ.get("WEBHOOK_URL") or os.environ.get("RENDER_EXTERNAL_URL")
+    return url.rstrip("/") if url else None
+
+
+def webhook_secret() -> str:
+    """Secret used both as the URL path and the X-Telegram-Bot-Api-Secret-Token header.
+
+    Telegram allows only A-Z a-z 0-9 _ - (1-256 chars) for the header, so we hash
+    WEBHOOK_SECRET (or the bot token as a fallback) into a hex string.
+    """
+    seed = os.environ.get("WEBHOOK_SECRET") or ("nnb-webhook:" + BOT_TOKEN)
+    return hashlib.sha256(seed.encode()).hexdigest()
+
+
+async def run_webhook(base_url: str) -> None:
+    """Run an aiohttp server: POST /<secret> receives updates, GET / and /healthz return 200."""
+    from aiohttp import web
+
+    port = int(os.environ.get("PORT", "10000"))
+    secret = webhook_secret()
+    path = f"/tg/{secret[:32]}"
+    app = build_app()
+
+    async def health(_request):
+        return web.Response(text="ok")
+
+    async def telegram_update(request):
+        token = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
+        if not hmac.compare_digest(token, secret):
+            return web.Response(status=403)
+        try:
+            data = await request.json()
+        except Exception:
+            return web.Response(status=400)
+        await app.update_queue.put(Update.de_json(data, app.bot))
+        return web.Response(text="ok")
+
+    web_app = web.Application()
+    web_app.router.add_get("/", health)
+    web_app.router.add_get("/healthz", health)
+    web_app.router.add_post(path, telegram_update)
+
+    runner = web.AppRunner(web_app, access_log=None)  # don't log the secret path
+    await runner.setup()
+    site = web.TCPSite(runner, "0.0.0.0", port)
+
+    async with app:
+        await app.start()
+        await site.start()
+        await app.bot.set_webhook(
+            url=base_url + path,
+            secret_token=secret,
+            allowed_updates=Update.ALL_TYPES,
+        )
+        logger.info("NeuraNote Bot running in webhook mode on port %d", port)
+        stop = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        import signal
+        for sig in (signal.SIGINT, signal.SIGTERM):  # Render sends SIGTERM on redeploy
+            try:
+                loop.add_signal_handler(sig, stop.set)
+            except NotImplementedError:
+                pass
+        try:
+            await stop.wait()
+        finally:
+            await runner.cleanup()
+            await app.stop()
+
+
+def main():
+    base_url = webhook_base_url()
+    if base_url:
+        asyncio.run(run_webhook(base_url))
+        return
+
+    app = build_app()
+    logger.info("NeuraNote Bot is running (polling)...")
+    # run_polling removes any existing webhook first
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
 if __name__ == "__main__":
-    import asyncio
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
     main()
-
-

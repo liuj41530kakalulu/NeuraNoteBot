@@ -2,5 +2,6 @@ python-telegram-bot==21.10
 PyMuPDF==1.25.5
 openai==1.82.0
 python-dotenv==1.0.1
-aiohttp==3.9.3
+aiohttp==3.10.11
 pymongo[srv]==4.7.3
+dnspython>=2.6.1
