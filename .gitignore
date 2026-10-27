@@ -5,3 +5,6 @@ __pycache__/
 *.pyc
 data/
 temp_*.pdf
+.venv/
+*.log
+.pytest_cache/
