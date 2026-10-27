@@ -23,7 +23,7 @@
 ### 料金
 | プラン | 内容 | 価格 |
 |---|---|---|
-| Free | 1日1PDF | 無料 |
+| Free | 1日1PDF（初日は3回） | 無料 |
 | Pro | PDF無制限・30日間 | 250 Telegram Stars / 月（約$5） |
 
 自動更新なし。期限内に `/buy` すると残り期間に30日追加。期限切れ時はボットが更新を案内します。
@@ -33,7 +33,9 @@
 ### セットアップ・デプロイ
 下記 [Setup](#setup) / [Deploy](#deploy) を参照してください。
 
-> ⚠️ Render 無料プランは15分アクセスがないとスリープします。スリープ中に届いた最初のメッセージは起動まで30〜60秒ほど遅れて返信されます（メッセージは失われません）。
+> ⚠️ Render 無料プランは15分アクセスがないとスリープします。スリープ中に届いた最初のメッセージは起動まで30〜60秒ほど遅れて返信されます（メッセージは失われません）。外部の監視サービス（UptimeRobot / cron-job.org）で `/healthz` を10分ごとに叩けば回避できます（[詳細](#optional-keep-it-awake-with-an-external-pinger)）。
+
+招待：`/invite` のリンクから来た友だちが初めてPDFを解析すると、双方に Pro 3日分。新規ユーザーは初日だけ3回まで無料。
 
 ---
 
@@ -54,11 +56,20 @@
 | `/status` | Plan, PDFs left today, Pro expiry |
 | `/pro` | Pro plan details |
 | `/buy` | Buy / extend 1 month of Pro with Telegram Stars |
+| `/invite` | Personal invite link — when a friend finishes their first PDF, both get 3 days of Pro (max 10 rewards per inviter) |
+| `/stats` | Admin only (`ADMIN_IDS`): users, activation, payers, Stars, breakdown by `?start=` source |
+
+### Growth features
+- **Source tracking:** share links like `https://t.me/NeuraNoteBot?start=v2ex`. The first `start` payload a user arrives with (`[A-Za-z0-9_-]`, ≤64 chars) is saved as their `source`; `/stats` shows users / activated / paid per source. No payload → `direct`.
+- **Onboarding:** `/start` replies in the user's Telegram language (中文 / 日本語 / English) with buttons: how to use, language, Pro, invite.
+- **First-day trial:** new users get `FIRST_DAY_FREE_LIMIT` (default 3) PDFs on the day they join, then the normal free limit.
+- **Referrals:** `https://t.me/NeuraNoteBot?start=ref_<user_id>`. Reward is granted once, after the invitee's first successful analysis (self-invites and unknown inviters are ignored).
+- **Share button:** results come with a 📤 Share button that opens Telegram's share sheet with the user's own invite link.
 
 ### Pricing
 | Plan | Includes | Price |
 |---|---|---|
-| Free | 1 PDF / day | Free |
+| Free | 1 PDF / day (3 on the first day) | Free |
 | Pro | Unlimited PDFs for 30 days | 250 ⭐ Telegram Stars / month (~$5) |
 
 No auto-renewal. Buying again while active adds 30 days to the current expiry. When Pro expires, the bot tells the user and offers `/buy` to renew. Legacy permanent-Pro users are migrated to 30 days from their next interaction.
@@ -75,6 +86,14 @@ cp .env.example .env   # fill in your values — never commit .env
 python bot.py
 ```
 
+Run the tests (no real MongoDB or Telegram needed — uses mongomock):
+```bash
+pip install -r requirements-dev.txt
+python -m pytest -q
+```
+
+BotFather description / about / command texts (EN / 中文 / 日本語): [`docs/botfather.md`](docs/botfather.md).
+
 ### Environment variables
 | Name | Required | Description |
 |---|---|---|
@@ -86,6 +105,10 @@ python bot.py
 | `WEBHOOK_URL` | – | Public base URL → enables webhook mode (Render: auto via `RENDER_EXTERNAL_URL`) |
 | `WEBHOOK_SECRET` | – | Secret for the webhook path + `X-Telegram-Bot-Api-Secret-Token` (falls back to a hash of the token) |
 | `PORT` | – | Webhook listen port (default `10000`; Render sets it) |
+| `ADMIN_IDS` | – | Comma-separated Telegram user IDs allowed to use `/stats` (get yours from [@userinfobot](https://t.me/userinfobot)) |
+| `FIRST_DAY_FREE_LIMIT` | – | PDFs allowed on a user's first day (default `3`) |
+| `REFERRAL_REWARD_DAYS` | – | Pro days granted to both inviter and invitee (default `3`) |
+| `REFERRAL_MAX_REWARDS` | – | Max referral rewards per inviter (default `10`) |
 
 ### Deploy
 **Modes:** if `WEBHOOK_URL` or `RENDER_EXTERNAL_URL` is set, `bot.py` runs a small aiohttp server on `0.0.0.0:$PORT` (`GET /` and `/healthz` → 200, Telegram updates on a secret path) and registers the webhook. Otherwise it uses long polling (and removes any webhook).
@@ -96,7 +119,14 @@ python bot.py
 3. In MongoDB Atlas → Network Access, allow `0.0.0.0/0` (Render free has no static IP).
 4. Only one instance may run per token: stop any local polling copy before deploying.
 
-> ⚠️ **Cold starts:** Render free web services sleep after 15 min without traffic. The first message after that wakes the service and is answered after ~30–60 s (Telegram retries, so nothing is lost). An external uptime pinger hitting `/healthz` avoids this, within Render's free-hour limits.
+> ⚠️ **Cold starts:** Render free web services sleep after 15 min without traffic. The first message after that wakes the service and is answered after ~30–60 s (Telegram retries, so nothing is lost).
+
+#### Optional: keep it awake with an external pinger
+The bot contains **no self-ping code**. If you want to avoid cold starts, use a free external monitor:
+- [UptimeRobot](https://uptimerobot.com) → New monitor → HTTP(s) → URL `https://<your-service>.onrender.com/healthz` → interval 5–10 min; or
+- [cron-job.org](https://cron-job.org) → new cron job → same URL → every 10 minutes.
+
+Budget: Render gives 750 free instance-hours per workspace per month; one always-on service uses ~744 h, so this only works if it is your **only** free web service. Render's free tier is intended for hobby/testing, so if usage grows (or Render changes its policy), move to a paid instance instead of pinging harder. Stop the pinger any time to go back to sleep-on-idle.
 
 #### Railway / Heroku-style
 The `Procfile` (`worker: python bot.py`) runs it as a polling **worker** — no public port needed.
@@ -115,7 +145,7 @@ The `Procfile` (`worker: python bot.py`) runs it as a polling **worker** — no 
 ### 价格
 | 方案 | 内容 | 价格 |
 |---|---|---|
-| 免费 | 每天 1 份 PDF | 免费 |
+| 免费 | 每天 1 份 PDF（首日 3 份） | 免费 |
 | Pro | 30 天内不限次数 | 250 Telegram Stars / 月（约 5 美元） |
 
 不自动续费。有效期内再次 `/buy` 会在原到期日上顺延 30 天；到期后机器人会提示续费。
@@ -125,7 +155,9 @@ The `Procfile` (`worker: python bot.py`) runs it as a polling **worker** — no 
 ### 部署
 见上方 [Setup](#setup)、[Environment variables](#environment-variables)、[Deploy](#deploy)。
 
-> ⚠️ Render 免费版 15 分钟没有请求就会休眠，休眠后收到的第一条消息要等 30–60 秒冷启动才回复（消息不会丢）。
+> ⚠️ Render 免费版 15 分钟没有请求就会休眠，休眠后收到的第一条消息要等 30–60 秒冷启动才回复（消息不会丢）。可以用外部监控（UptimeRobot / cron-job.org）每 10 分钟访问一次 `/healthz` 来避免（[说明](#optional-keep-it-awake-with-an-external-pinger)），代码里没有自 ping。
+
+邀请：好友通过 `/invite` 链接进来并完成第一次 PDF 分析后，双方各得 3 天 Pro；新用户注册当天可免费用 3 次。管理员在 `ADMIN_IDS` 里配置后可用 `/stats` 看各渠道（`?start=` 来源）的用户、激活和付费数据。
 
 ---
 

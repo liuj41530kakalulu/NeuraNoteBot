@@ -4,6 +4,8 @@ import hmac
 import tempfile
 import logging
 import asyncio
+import html
+from urllib.parse import quote
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, LabeledPrice
 from telegram.ext import (
     Application,
@@ -14,8 +16,12 @@ from telegram.ext import (
     filters,
     ContextTypes,
 )
-from config import BOT_TOKEN, PRO_PRICE_STARS, FREE_DAILY_LIMIT, PRO_PERIOD_DAYS
+from config import (
+    BOT_TOKEN, PRO_PRICE_STARS, FREE_DAILY_LIMIT, PRO_PERIOD_DAYS, ADMIN_IDS,
+    REFERRAL_REWARD_DAYS, REFERRAL_MAX_REWARDS, STAR_USD_RATE, FIRST_DAY_FREE_LIMIT,
+)
 import users
+from texts import t
 import ai
 from pdf_parser import extract_text
 
@@ -32,25 +38,6 @@ LANG_DISPLAY = {
     "jp": "日本語",
     "bilingual": "双语 / Bilingual",
 }
-
-WELCOME = (
-    "🧠 *Welcome to NeuraNote!*\n\n"
-    "Your AI lecture companion for university students.\n\n"
-    "Upload any lecture PDF and I'll instantly generate:\n"
-    "📝 *Summary* — Core concepts & exam focus\n"
-    "🗺️ *Mindmap* — Visual knowledge structure\n"
-    "📚 *Questions* — Practice problems with explanations\n\n"
-    "*Commands:*\n"
-    "/lang `en|cn|jp|bilingual` — Set output language\n"
-    "/status — Check your plan\n"
-    "/pro — Pro plan details\n"
-    "/buy — Upgrade to Pro (Telegram Stars)\n"
-    "/help — Show this message\n\n"
-    "🆓 *Free:* 1 PDF per day\n"
-    f"⭐ *Pro:* Unlimited PDFs — {PRO_PRICE_STARS} Stars / month\n\n"
-    "Send me a PDF to get started! 🚀"
-)
-
 
 UPSELL = (
     f"⭐ Upgrade to *Pro* for unlimited PDFs — {PRO_PRICE_STARS} Telegram Stars / month.\n"
@@ -73,13 +60,134 @@ def _upsell(user_id: int) -> str:
 
 # ── Command handlers ──────────────────────────────────────────────────────────
 
+BOT_USERNAME_FALLBACK = "NeuraNoteBot"
+
+COMMANDS_HELP = (
+    "<b>Commands</b>\n"
+    "/lang en|cn|jp|bilingual — output language\n"
+    "/status — your plan &amp; PDFs left today\n"
+    "/pro — Pro details · /buy — buy Pro with Stars\n"
+    "/invite — invite friends, both get free Pro days"
+)
+
+
+def _bot_username(context: ContextTypes.DEFAULT_TYPE) -> str:
+    try:
+        return context.bot.username or BOT_USERNAME_FALLBACK
+    except Exception:
+        return BOT_USERNAME_FALLBACK
+
+
+def invite_link(context: ContextTypes.DEFAULT_TYPE, user_id: int) -> str:
+    return f"https://t.me/{_bot_username(context)}?start=ref_{user_id}"
+
+
+def share_url(context: ContextTypes.DEFAULT_TYPE, user_id: int, lang: str) -> str:
+    return (
+        "https://t.me/share/url?url=" + quote(invite_link(context, user_id), safe="")
+        + "&text=" + quote(t("share_text", lang), safe="")
+    )
+
+
+def _onboarding_keyboard(lang: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton(t("btn_howto", lang), callback_data="onb:howto"),
+            InlineKeyboardButton(t("btn_lang", lang), callback_data="onb:lang"),
+        ],
+        [
+            InlineKeyboardButton(t("btn_pro", lang), callback_data="onb:pro"),
+            InlineKeyboardButton(t("btn_invite", lang), callback_data="onb:invite"),
+        ],
+    ])
+
+
+def _lang_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("English", callback_data="setlang:en"),
+            InlineKeyboardButton("中文", callback_data="setlang:cn"),
+        ],
+        [
+            InlineKeyboardButton("日本語", callback_data="setlang:jp"),
+            InlineKeyboardButton("双语 / Bilingual", callback_data="setlang:bilingual"),
+        ],
+    ])
+
+
+def _welcome_text(user_id: int, lang: str) -> str:
+    trial = t("trial", lang) if users.is_first_day(user_id) and FIRST_DAY_FREE_LIMIT > FREE_DAILY_LIMIT else ""
+    return t("welcome", lang, trial=trial)
+
+
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    users.get_user(update.effective_user.id)
-    await update.message.reply_text(WELCOME, parse_mode="Markdown")
+    tg_user = update.effective_user
+    payload = context.args[0] if context.args else None
+    user, created = users.register_user(tg_user.id, payload, tg_user.language_code)
+    lang = user.get("lang", "en")
+    await update.message.reply_text(
+        _welcome_text(tg_user.id, lang),
+        parse_mode="HTML",
+        reply_markup=_onboarding_keyboard(lang),
+    )
+    if created and user.get("referred_by"):
+        await update.message.reply_text(t("invited", lang))
 
 
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(WELCOME, parse_mode="Markdown")
+    uid = update.effective_user.id
+    lang = users.get_user(uid).get("lang", "en")
+    await update.message.reply_text(
+        _welcome_text(uid, lang) + "\n\n" + COMMANDS_HELP,
+        parse_mode="HTML",
+        reply_markup=_onboarding_keyboard(lang),
+    )
+
+
+async def cmd_invite(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    lang = users.get_user(uid).get("lang", "en")
+    await update.message.reply_text(
+        _invite_text(context, uid, lang),
+        parse_mode="HTML",
+        disable_web_page_preview=True,
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(t("btn_share", lang), url=share_url(context, uid, lang))]]),
+    )
+
+
+def _invite_text(context: ContextTypes.DEFAULT_TYPE, uid: int, lang: str) -> str:
+    invited, rewards = users.referral_count(uid)
+    return t(
+        "invite", lang,
+        link=html.escape(invite_link(context, uid)),
+        invited=invited, rewards=rewards, cap=REFERRAL_MAX_REWARDS,
+    )
+
+
+async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id not in ADMIN_IDS:
+        return  # silently ignore: the command is admin-only
+    await update.message.reply_text(format_stats(users.stats()), parse_mode="HTML")
+
+
+def format_stats(s: dict) -> str:
+    def pct(a: int, b: int) -> str:
+        return f"{(100 * a / b):.1f}%" if b else "–"
+    lines = [
+        "📊 <b>NeuraNote stats</b>",
+        f"Users: {s['total']} (new 24h: {s['new_24h']}, 7d: {s['new_7d']})",
+        f"Activated (≥1 PDF): {s['activated']} ({pct(s['activated'], s['total'])})",
+        f"Referred: {s['referred']}",
+        f"Pro active now: {s['pro_active']}",
+        f"Paying users: {s['payers']} ({pct(s['payers'], s['activated'])} of activated)",
+        f"Payments: {s['payments']} · ⭐ {s['stars']} (7d: {s['payments_7d']} · ⭐ {s['stars_7d']})",
+        f"Est. net: ${s['stars'] * STAR_USD_RATE:.2f} (at ${STAR_USD_RATE}/Star)",
+        "",
+        "<b>By source</b> (users / activated / paid)",
+    ]
+    for src, v in list(s["by_source"].items())[:20]:
+        lines.append(f"• {html.escape(src)}: {v['users']} / {v['activated']} / {v['paid']}")
+    return "\n".join(lines)
 
 
 async def cmd_lang(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -118,7 +226,7 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
         remaining = users.remaining_today(update.effective_user.id)
         await update.message.reply_text(
             f"🆓 *Free Plan*\n\n"
-            f"PDFs remaining today: *{remaining}/{FREE_DAILY_LIMIT}*\n\n"
+            f"PDFs remaining today: *{remaining}/{users.daily_limit(uid)}*\n\n"
             + _upsell(uid),
             parse_mode="Markdown",
         )
@@ -163,7 +271,14 @@ async def handle_pre_checkout(update: Update, context: ContextTypes.DEFAULT_TYPE
 
 async def handle_successful_payment(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
+    payment = update.message.successful_payment
     until = users.extend_pro(user_id)
+    try:
+        users.record_payment(
+            user_id, payment.total_amount, payment.telegram_payment_charge_id, payment.invoice_payload
+        )
+    except Exception:
+        logger.exception("Failed to record payment")
     await update.message.reply_text(
         "🎉 *Welcome to NeuraNote Pro!*\n\n"
         "You now have unlimited PDF analyses.\n"
@@ -183,7 +298,8 @@ async def handle_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(
             "⚠️ *Daily limit reached*\n\n"
             f"Free users get {FREE_DAILY_LIMIT} PDF analysis per day.\n\n"
-            + _upsell(user_id),
+            + _upsell(user_id)
+            + "\n\n" + t("invite_hint", user.get("lang")),
             parse_mode="Markdown",
         )
         return
@@ -208,6 +324,7 @@ async def handle_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         users.save_session(user_id, text)
         users.record_analysis(user_id)
+        await _maybe_reward_referral(context, user_id, user.get("lang", "en"))
 
         word_count = len(text.split())
         lang_label = LANG_DISPLAY.get(user["lang"], "English")
@@ -230,6 +347,23 @@ async def handle_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE):
             os.remove(file_path)
 
 
+async def _maybe_reward_referral(context, user_id: int, lang: str) -> None:
+    try:
+        granted, inviter = users.maybe_reward_referral(user_id)
+    except Exception:
+        logger.exception("Referral reward failed")
+        return
+    if not granted:
+        return
+    try:
+        await context.bot.send_message(user_id, t("reward_invitee", lang))
+        if inviter is not None:
+            inviter_lang = users.get_user(inviter).get("lang", "en")
+            await context.bot.send_message(inviter, t("reward_inviter", inviter_lang))
+    except Exception:
+        logger.warning("Could not send referral reward notification")
+
+
 # ── Inline button handler ─────────────────────────────────────────────────────
 
 ACTION_LABELS = {
@@ -239,8 +373,8 @@ ACTION_LABELS = {
 }
 
 
-def _make_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
+def _make_keyboard(share: str | None = None, share_label: str = "📤 Share") -> InlineKeyboardMarkup:
+    rows = [
         [
             InlineKeyboardButton("📝 Summary", callback_data="summary"),
             InlineKeyboardButton("🗺️ Mindmap", callback_data="mindmap"),
@@ -248,7 +382,10 @@ def _make_keyboard() -> InlineKeyboardMarkup:
         [
             InlineKeyboardButton("📚 Practice Questions", callback_data="questions"),
         ],
-    ])
+    ]
+    if share:
+        rows.append([InlineKeyboardButton(share_label, url=share)])
+    return InlineKeyboardMarkup(rows)
 
 
 async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -304,7 +441,7 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         await query.edit_message_text(
             "✅ Done! Choose another action:",
-            reply_markup=_make_keyboard(),
+            reply_markup=_make_keyboard(share_url(context, user_id, lang), t("btn_share", lang)),
         )
 
     except Exception as e:
@@ -313,6 +450,39 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"❌ Error generating content. Please try again.\n\n({type(e).__name__})",
             reply_markup=_make_keyboard(),
         )
+
+
+async def handle_onboarding(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    uid = query.from_user.id
+    lang = users.get_user(uid).get("lang", "en")
+    data = query.data or ""
+
+    if data == "onb:howto":
+        await query.message.reply_text(t("howto", lang), parse_mode="HTML")
+    elif data == "onb:lang":
+        await query.message.reply_text(t("choose_lang", lang), reply_markup=_lang_keyboard())
+    elif data == "onb:pro":
+        await query.message.reply_text(
+            "⭐ *NeuraNote Pro*\n\n"
+            "• Unlimited PDF analyses\n"
+            f"• {PRO_PRICE_STARS} Telegram Stars / {PRO_PERIOD_DAYS} days, no auto-renewal\n\n"
+            "👉 /buy to pay with Telegram Stars · /status for your plan",
+            parse_mode="Markdown",
+        )
+    elif data == "onb:invite":
+        await query.message.reply_text(
+            _invite_text(context, uid, lang),
+            parse_mode="HTML",
+            disable_web_page_preview=True,
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(t("btn_share", lang), url=share_url(context, uid, lang))]]),
+        )
+    elif data.startswith("setlang:"):
+        new = data.split(":", 1)[1]
+        if new in LANG_DISPLAY:
+            users.set_lang(uid, new)
+            await query.edit_message_text(f"✅ Language set to {LANG_DISPLAY[new]}")
 
 
 async def _send_long(query, text: str):
@@ -330,8 +500,48 @@ async def _send_long(query, text: str):
 
 # ── Entry point ───────────────────────────────────────────────────────────────
 
+BOT_COMMANDS = {
+    None: [
+        ("start", "Welcome & how to use"),
+        ("lang", "Output language: en / cn / jp / bilingual"),
+        ("status", "Your plan and PDFs left today"),
+        ("invite", "Invite friends, both get free Pro days"),
+        ("pro", "Pro plan details"),
+        ("buy", "Buy 30 days of Pro with Telegram Stars"),
+        ("help", "Help"),
+    ],
+    "zh": [
+        ("start", "开始使用 / 使用说明"),
+        ("lang", "输出语言：en / cn / jp / bilingual"),
+        ("status", "我的方案和今日剩余次数"),
+        ("invite", "邀请好友，双方都得免费 Pro"),
+        ("pro", "Pro 详情"),
+        ("buy", "用 Telegram Stars 购买 30 天 Pro"),
+        ("help", "帮助"),
+    ],
+    "ja": [
+        ("start", "はじめる・使い方"),
+        ("lang", "出力言語：en / cn / jp / bilingual"),
+        ("status", "プランと今日の残り回数"),
+        ("invite", "友だち招待で双方に Pro 無料日数"),
+        ("pro", "Pro の詳細"),
+        ("buy", "Telegram Stars で Pro 30日を購入"),
+        ("help", "ヘルプ"),
+    ],
+}
+
+
+async def _post_init(app: Application) -> None:
+    """Publish the command menu (public commands only; /stats stays hidden)."""
+    for lang, cmds in BOT_COMMANDS.items():
+        try:
+            await app.bot.set_my_commands(cmds, language_code=lang)
+        except Exception:
+            logger.warning("set_my_commands failed for %s", lang)
+
+
 def build_app() -> Application:
-    app = Application.builder().token(BOT_TOKEN).build()
+    app = Application.builder().token(BOT_TOKEN).post_init(_post_init).build()
 
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_help))
@@ -339,10 +549,13 @@ def build_app() -> Application:
     app.add_handler(CommandHandler("status", cmd_status))
     app.add_handler(CommandHandler("pro", cmd_pro))
     app.add_handler(CommandHandler("buy", cmd_buy))
+    app.add_handler(CommandHandler("invite", cmd_invite))
+    app.add_handler(CommandHandler("stats", cmd_stats))
     app.add_handler(PreCheckoutQueryHandler(handle_pre_checkout))
     app.add_handler(MessageHandler(filters.SUCCESSFUL_PAYMENT, handle_successful_payment))
     app.add_handler(MessageHandler(filters.Document.PDF, handle_pdf))
-    app.add_handler(CallbackQueryHandler(handle_button))
+    app.add_handler(CallbackQueryHandler(handle_onboarding, pattern=r"^(onb|setlang):"))
+    app.add_handler(CallbackQueryHandler(handle_button, pattern=r"^(summary|mindmap|questions)$"))
     return app
 
 
@@ -402,6 +615,7 @@ async def run_webhook(base_url: str) -> None:
             secret_token=secret,
             allowed_updates=Update.ALL_TYPES,
         )
+        await _post_init(app)  # manual lifecycle: post_init isn't called automatically here
         logger.info("NeuraNote Bot running in webhook mode on port %d", port)
         stop = asyncio.Event()
         loop = asyncio.get_running_loop()
@@ -419,6 +633,7 @@ async def run_webhook(base_url: str) -> None:
 
 
 def main():
+    users.init_indexes()
     base_url = webhook_base_url()
     if base_url:
         asyncio.run(run_webhook(base_url))
