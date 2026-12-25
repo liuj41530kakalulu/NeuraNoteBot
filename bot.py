@@ -7,6 +7,7 @@ import asyncio
 import html
 from urllib.parse import quote
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, LabeledPrice
+from telegram.helpers import escape_markdown
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -331,7 +332,7 @@ async def handle_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         await status.edit_text(
             f"✅ *PDF ready!*\n\n"
-            f"📄 {update.message.document.file_name}\n"
+            f"📄 {escape_markdown(update.message.document.file_name or 'PDF')}\n"
             f"📊 ~{word_count:,} words extracted\n"
             f"🌐 Output language: {lang_label}\n\n"
             f"What would you like to generate?",
