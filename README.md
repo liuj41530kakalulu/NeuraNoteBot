@@ -4,10 +4,7 @@
 
 [日本語](#日本語) · [English](#english) · [中文](#中文)
 
-<!-- Screenshots: replace with real images -->
-| Upload | Summary | Mind map | Quiz |
-|---|---|---|---|
-| ![upload](docs/screenshot-upload.png) | ![summary](docs/screenshot-summary.png) | ![mindmap](docs/screenshot-mindmap.png) | ![quiz](docs/screenshot-quiz.png) |
+**Bot:** [t.me/NeuraNoteBot](https://t.me/NeuraNoteBot)
 
 ---
 
@@ -19,6 +16,32 @@
 - 📚 **練習問題**：解説付きの問題を自動生成
 - 🌐 出力言語：日本語 / 中文 / English / バイリンガル（`/lang jp|cn|en|bilingual`）
 - 💾 PDFテキストは MongoDB に一時保存（既定24時間で自動削除）。再起動後もボタン操作が可能
+
+### 仕組み
+```mermaid
+flowchart LR
+  U[利用者] -->|PDF| B[bot.py<br>Telegram の受付]
+  B --> P[pdf_parser.py<br>文字の抽出]
+  P --> D[(MongoDB<br>一時保存・利用者情報)]
+  B -->|ボタン操作| A[ai.py<br>プロンプト＋LLM API]
+  A -->|要約・問題| U
+  A -->|Mermaid を画像化| U
+```
+
+| 工夫した点 | 内容 |
+|---|---|
+| API 費用 | 送る文章を 15,000 文字まで、出力も機能ごとに上限を設定 |
+| 個人データ | PDF は文字の抽出後すぐ削除、抽出した文章も既定 24 時間で自動削除 |
+| 再起動対策 | 状態を MongoDB に保存し、再起動後もボタンが使える |
+| 集客の計測 | `?start=` で流入元を記録し、登録・利用・課金を流入元ごとに集計 |
+
+### 開発の進め方
+個人開発です。実装には AI コーディングツールを活用し、要件整理・設計・変更内容の確認・テストは自分で担当しています。変更は Pull Request 単位で管理し、GitHub Actions で自動テストを実行します。
+
+### 今後の課題
+- スキャン画像の PDF に未対応（文字を抽出できるPDFのみ）
+- 15,000 文字を超える資料は先頭部分のみを使用
+- AI の出力の正確さを自動で評価する仕組みがない
 
 ### 料金
 | プラン | 内容 | 価格 |

@@ -88,3 +88,39 @@ def test_cmd_invite(users_mod):
     users_mod.register_user(5, None, "en")
     asyncio.run(bot.cmd_invite(upd, ctx))
     assert "https://t.me/NeuraNoteBot?start=ref_5" in msg.sent[0][0]
+
+
+def test_pdf_filename_with_underscore_is_escaped(users_mod, monkeypatch):
+    """An unescaped "_" in a file name makes Telegram reject the Markdown message."""
+    import asyncio
+    import bot
+    edits = []
+
+    class Status:
+        async def edit_text(self, text, **kw):
+            edits.append((text, kw))
+
+    class TgFile:
+        async def download_to_drive(self, path):
+            pass
+
+    class Document:
+        file_name = "lecture_1.pdf"
+
+        async def get_file(self):
+            return TgFile()
+
+    class Message:
+        document = Document()
+
+        async def reply_text(self, text, **kw):
+            return Status()
+
+    monkeypatch.setattr(bot, "extract_text", lambda path: "lecture text " * 20)
+    monkeypatch.setattr(bot.users, "save_session", lambda *a: None)
+    users_mod.register_user(77, None, "en")
+    upd = SimpleNamespace(effective_user=SimpleNamespace(id=77), message=Message())
+    asyncio.run(bot.handle_pdf(upd, SimpleNamespace(bot=None)))
+    text, kw = edits[-1]
+    assert kw["parse_mode"] == "Markdown"
+    assert "lecture\\_1.pdf" in text
